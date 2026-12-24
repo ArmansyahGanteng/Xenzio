@@ -1,0 +1,24 @@
+import { createClient } from "@supabase/supabase-js";
+import { createHash } from "node:crypto";
+const cors = {"Access-Control-Allow-Origin":"*","Access-Control-Allow-Methods":"GET,OPTIONS","Access-Control-Allow-Headers":"Content-Type"};
+const reply=(status,body,headers={})=>new Response(body,{status,headers:{...cors,...headers}});
+export default async (req) => {
+  if(req.method==="OPTIONS") return new Response(null,{status:204,headers:cors});
+  if(req.method!=="GET") return reply(405,"Method not allowed");
+  const token=new URL(req.url).searchParams.get("token");
+  if(!token || token.length<32 || token.length>160) return reply(400,"Invalid subscription token");
+  const url=process.env.SUPABASE_URL, service=process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if(!url||!service) return reply(503,"Subscription service is not configured");
+  const db=createClient(url,service,{auth:{persistSession:false}});
+  const token_hash=createHash("sha256").update(token).digest("hex");
+  const {data:key,error}=await db.from("access_keys").select("id,status,expires_at").eq("token_hash",token_hash).maybeSingle();
+  if(error) return reply(500,"Unable to validate subscription");
+  if(!key||key.status!=="active"||(key.expires_at&&new Date(key.expires_at)<new Date())) return reply(403,"Subscription key is invalid or expired");
+  const {data:nodes,error:nerr}=await db.from("proxy_nodes").select("name,protocol,uri,status").eq("status","online").order("created_at",{ascending:false});
+  if(nerr) return reply(500,"Unable to load proxy nodes");
+  const valid=(nodes||[]).filter(n=>typeof n.uri==="string"&&/^(vless|vmess|trojan|ss|socks|hysteria2):\/\//i.test(n.uri.trim()));
+  if(!valid.length) return reply(503,"No active proxy nodes are configured");
+  await db.from("subscription_events").insert({access_key_id:key.id,event_type:"fetch"});
+  const body=valid.map(n=>n.uri.trim()).join("\n")+"\n";
+  return reply(200,body,{"Content-Type":"text/plain; charset=utf-8","Cache-Control":"no-store, no-cache, must-revalidate","Profile-Title":"XenzioProject","Subscription-Userinfo":"upload=0; download=0; total=0; expire=0","Content-Disposition":"inline; filename=xenzio-subscription.txt"});
+};
